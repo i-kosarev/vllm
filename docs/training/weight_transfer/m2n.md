@@ -170,6 +170,14 @@ mesh factorizations and placements. For example, a two-rank group can use
 contiguous globally. vLLM does not infer trainer ownership from names or from
 the inference pipeline topology; the producer supplies it.
 
+For example, a PP=2 x EP=2 x FSDP=2 trainer with rank `4 * pp + 2 * ep + fsdp`
+can declare one group per `(pp, ep)` pair: `((0, 1), (2, 3), (4, 5), (6, 7))`.
+Experts select the group of their stage and EP rank. Dense parameters, which EP
+replicates, select the `ep=0` group of their stage, so the `ep=1` copies are not
+sent. Every parameter then uses a `(2, 1)` FSDP mesh over its group. If dense
+parameters were instead sharded across EP ranks, their owners would overlap the
+expert groups, which this contract cannot express.
+
 Returning `None` from `source_topology()` preserves the existing behavior:
 every trainer belongs to one common group, and `iter_group(0)` delegates to the
 source's normal iterator. Multiple routes can use pre-shared NCCL unique IDs
