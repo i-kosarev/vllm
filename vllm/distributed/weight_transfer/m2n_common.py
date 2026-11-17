@@ -32,7 +32,8 @@ if TYPE_CHECKING:
 # layouts survive the JSON init handshake without a custom encoder.
 REPLICATE = -1
 
-# `NCCL_RESHARD_MAX_TENSOR_DIMS`; 4-D and higher are rejected by the library.
+# `NCCL_RESHARD_MAX_TENSOR_DIMS`. Higher-rank parameters are folded into a
+# view of at most this rank (see `fold_dims`).
 MAX_TENSOR_DIMS = 3
 
 MESH_NDIMS = 2
@@ -354,11 +355,60 @@ def check_transferable(name: str, dtype: torch.dtype, shape: Sequence[int]) -> N
             f"parameter '{name}' has dtype {dtype}, which nccl_m2n does not "
             f"support. Supported: {sorted(str(d) for d in SUPPORTED_DTYPES)}"
         )
-    if not 1 <= len(shape) <= MAX_TENSOR_DIMS:
-        raise ValueError(
-            f"parameter '{name}' has rank {len(shape)}; nccl_m2n supports "
-            f"rank 1..{MAX_TENSOR_DIMS}"
-        )
+    if not shape:
+        raise ValueError(f"parameter '{name}' must have rank >= 1")
+
+
+def fold_dims(
+    shape: Sequence[int],
+    src: tuple[M2NMesh, Placements],
+    dst: tuple[M2NMesh, Placements],
+) -> tuple[tuple[int, ...], ...] | None:
+    """Group the dims of a rank > 3 parameter into at most 3 folded dims.
+
+    Each group starts at a dim that either resolved layout shards over more
+    than one rank and takes the unsharded dims after it, so equal contiguous
+    blocks of the merged dim are exactly the shards of its first dim. Unit
+    dims never start a group. Each layout shards at most one dim, so there are
+    at most 3 groups. Both sides derive the same groups from the global shape
+    and both layouts.
+
+    Returns:
+        `None` when the parameter already has rank <= 3, else the groups.
+
+    """
+    if len(shape) <= MAX_TENSOR_DIMS:
+        return None
+    sharded = {
+        code
+        for mesh, placements in (src, dst)
+        for axis, code in enumerate(placements)
+        if code != REPLICATE and mesh.dims[axis] > 1
+    }
+    groups: list[tuple[int, ...]] = []
+    start, extent = 0, 1
+    for dim, size in enumerate(shape):
+        if dim in sharded and extent != 1:
+            groups.append(tuple(range(start, dim)))
+            start, extent = dim, 1
+        extent *= size
+    groups.append(tuple(range(start, len(shape))))
+    assert len(groups) <= MAX_TENSOR_DIMS, (shape, src, dst)
+    return tuple(groups)
+
+
+def fold_shape(
+    shape: Sequence[int], groups: tuple[tuple[int, ...], ...]
+) -> tuple[int, ...]:
+    return tuple(math.prod(shape[dim] for dim in group) for group in groups)
+
+
+def fold_placements(
+    placements: Placements, groups: tuple[tuple[int, ...], ...]
+) -> Placements:
+    group_of = {dim: index for index, group in enumerate(groups) for dim in group}
+    folded = tuple(code if code == REPLICATE else group_of[code] for code in placements)
+    return cast(Placements, folded)
 
 
 def _shard_spec(mesh: M2NMesh, placements: Placements) -> tuple[int, int]:
@@ -1438,6 +1488,22 @@ def validate_local_buffer(m2n: Any, meta: M2NParamMeta, buffer: Any) -> None:
     if isinstance(buffer, int):
         return
 
+    expected = expected_local_shape(meta)
+    if len(meta.shape) > MAX_TENSOR_DIMS:
+        # `DistTensor` rejects rank > 3; `reshard_param` folds this buffer.
+        if not isinstance(buffer, torch.Tensor) or not buffer.is_contiguous():
+            raise ValueError(
+                f"parameter '{meta.name}' has rank {len(meta.shape)}; its source "
+                "buffer must be a contiguous torch tensor or a raw pointer"
+            )
+        if buffer.dtype != meta.dtype or tuple(buffer.shape) != expected:
+            raise ValueError(
+                f"parameter '{meta.name}' source returned {buffer.dtype} "
+                f"{tuple(buffer.shape)}, but its metadata implies {meta.dtype} "
+                f"{expected}"
+            )
+        return
+
     mesh, placements = resolve_layout(
         meta.source_layout.mesh, meta.source_layout.placements
     )
@@ -1459,13 +1525,56 @@ def validate_local_buffer(m2n: Any, meta: M2NParamMeta, buffer: Any) -> None:
             f"but its metadata declared {declared.dtype}"
         )
 
-    expected = expected_local_shape(meta)
     if actual.local_shape != expected:
         raise ValueError(
             f"parameter '{meta.name}' source returned local shape "
             f"{actual.local_shape}, but layout {meta.source_layout} implies "
             f"{expected} from global shape {meta.shape}"
         )
+
+
+def reshard_param(
+    m2n: Any,
+    src: Any,
+    dst: torch.Tensor | None,
+    comm: Any,
+    stream: torch.cuda.Stream,
+    meta: M2NParamMeta,
+    dst_layout: tuple[M2NMesh, Placements],
+    handle: Any,
+) -> None:
+    """Issue one parameter's reshard; both sides call it with the same plan.
+
+    `src` is this trainer rank's local buffer (tensor, CUDA Array Interface
+    object or raw pointer) or `None`; `dst` is this worker's buffer or `None`.
+    Rank > 3 parameters are passed as views folded by `fold_dims`.
+    """
+    src_layout = resolve_layout(meta.source_layout.mesh, meta.source_layout.placements)
+    local_shape = expected_local_shape(meta)
+    groups = fold_dims(meta.shape, src_layout, dst_layout)
+    if groups is not None:
+        local_shape = fold_shape(local_shape, groups)
+        src_layout = (src_layout[0], fold_placements(src_layout[1], groups))
+        dst_layout = (dst_layout[0], fold_placements(dst_layout[1], groups))
+        if isinstance(src, torch.Tensor):
+            src = src.view(fold_shape(src.shape, groups))
+        if dst is not None:
+            dst = dst.view(fold_shape(dst.shape, groups))
+    raw_pointer_args = {}
+    if isinstance(src, int):
+        raw_pointer_args = {"src_local_shape": local_shape, "src_dtype": meta.dtype}
+    m2n.reshard(
+        src,
+        dst,
+        comm,
+        stream,
+        src_mesh=to_mesh(m2n, src_layout[0]),
+        src_placements=to_placements(m2n, src_layout[1]),
+        dst_mesh=to_mesh(m2n, dst_layout[0]),
+        dst_placements=to_placements(m2n, dst_layout[1]),
+        handle=handle,
+        **raw_pointer_args,
+    )
 
 
 def to_mesh(m2n: Any, mesh: M2NMesh) -> Any:

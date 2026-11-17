@@ -58,10 +58,9 @@ from vllm.distributed.weight_transfer.m2n_common import (
     expected_local_shape,
     import_m2n,
     prepare_m2n_local_runtime,
+    reshard_param,
     resolve_layout,
     source_plan_digest,
-    to_mesh,
-    to_placements,
     validate_transfer_plan,
 )
 from vllm.distributed.weight_transfer.m2n_layout import (
@@ -858,23 +857,15 @@ class M2NWeightTransferEngine(
         `dst_placements` describes the buffer's logical placement over the
         worker mesh; `dst_buffer` is this rank's physical storage.
         """
-        m2n = self._m2n
-        src_mesh, resolved_src_placements = resolve_layout(
-            src_meta.source_layout.mesh, src_meta.source_layout.placements
-        )
-        dst_mesh, resolved_dst_placements = resolve_layout(
-            route_dst_mesh, dst_placements
-        )
-        m2n.reshard(
+        reshard_param(
+            self._m2n,
             None,
             dst_buffer,
             comm,
             stream,
-            src_mesh=to_mesh(m2n, src_mesh),
-            src_placements=to_placements(m2n, resolved_src_placements),
-            dst_mesh=to_mesh(m2n, dst_mesh),
-            dst_placements=to_placements(m2n, resolved_dst_placements),
-            handle=self._handle,
+            src_meta,
+            resolve_layout(route_dst_mesh, dst_placements),
+            self._handle,
         )
 
     def _synchronize_route_streams(self) -> None:

@@ -54,10 +54,9 @@ from vllm.distributed.weight_transfer.m2n_common import (
     expected_local_shape,
     import_m2n,
     prepare_m2n_local_runtime,
+    reshard_param,
     resolve_layout,
     source_plan_digest,
-    to_mesh,
-    to_placements,
     validate_local_buffer,
 )
 from vllm.distributed.weight_transfer.m2n_source import M2NWeightSource
@@ -1038,31 +1037,18 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
                                     f"buffer for owned parameter {meta.name!r}"
                                 )
                             validate_local_buffer(m2n, meta, buffer)
-                            src_mesh, src_placements = resolve_layout(
-                                meta.source_layout.mesh,
-                                meta.source_layout.placements,
-                            )
-                            dst_mesh, dst_placements = resolve_layout(
-                                route.dst_mesh,
-                                self._dst_placements[param_index],
-                            )
-                            raw_pointer_args = {}
-                            if isinstance(buffer, int):
-                                raw_pointer_args = {
-                                    "src_local_shape": expected_local_shape(meta),
-                                    "src_dtype": meta.dtype,
-                                }
-                            m2n.reshard(
+                            reshard_param(
+                                m2n,
                                 buffer,
                                 None,
                                 communicator,
                                 stream,
-                                src_mesh=to_mesh(m2n, src_mesh),
-                                src_placements=to_placements(m2n, src_placements),
-                                dst_mesh=to_mesh(m2n, dst_mesh),
-                                dst_placements=to_placements(m2n, dst_placements),
-                                handle=self._handle,
-                                **raw_pointer_args,
+                                meta,
+                                resolve_layout(
+                                    route.dst_mesh,
+                                    self._dst_placements[param_index],
+                                ),
+                                self._handle,
                             )
                             record_stream = getattr(buffer, "record_stream", None)
                             if callable(record_stream):

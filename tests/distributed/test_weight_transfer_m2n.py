@@ -8,7 +8,9 @@ needs the M2N runtime and multiple GPUs, so it is exercised separately.
 """
 
 import gc
+import itertools
 import logging
+import math
 import socket
 import weakref
 from contextlib import contextmanager
@@ -49,6 +51,9 @@ from vllm.distributed.weight_transfer.m2n_common import (
     check_source_plan_agreement,
     create_m2n_communicator,
     expected_local_shape,
+    fold_dims,
+    fold_placements,
+    fold_shape,
     resolve_layout,
     source_plan_digest,
 )
@@ -603,6 +608,39 @@ class TestLayout:
         with pytest.raises(ValueError, match=match):
             expected_local_shape(meta)
 
+    @pytest.mark.parametrize(
+        ("shape", "src", "dst", "groups"),
+        [
+            # Command A+ vision patch embedding, FSDP rows to replicated workers.
+            ((1152, 3, 16, 16), (0, REPLICATE), REPLICATED, ((0, 1, 2, 3),)),
+            ((1152, 3, 16, 16), (0, REPLICATE), (REPLICATE, 2), ((0, 1), (2, 3))),
+            ((6, 8, 4, 12), (1, REPLICATE), (REPLICATE, 3), ((0,), (1, 2), (3,))),
+            ((1, 8, 1, 12, 2), (1, REPLICATE), (REPLICATE, 3), ((0, 1, 2), (3, 4))),
+        ],
+    )
+    def test_rank_above_three_folds_to_the_same_shards(self, shape, src, dst, groups):
+        """Every rank's folded shard holds the elements of its unfolded shard,
+        in the same order, so a folded reshard moves the same bytes."""
+        layouts = [
+            resolve_layout(M2NMesh((4, 1), 0), src),
+            resolve_layout(M2NMesh((1, 4), 4), dst),
+        ]
+        assert fold_dims(shape, *layouts) == groups
+        full = torch.arange(math.prod(shape)).reshape(shape)
+        folded = full.reshape(fold_shape(shape, groups))
+        for mesh, placements in layouts:
+            folded_placements = fold_placements(placements, groups)
+            for coord in itertools.product(*(range(size) for size in mesh.dims)):
+                shard, folded_shard = full, folded
+                for axis, index in enumerate(coord):
+                    if placements[axis] != REPLICATE:
+                        parts = mesh.dims[axis]
+                        shard = shard.chunk(parts, placements[axis])[index]
+                        folded_shard = folded_shard.chunk(
+                            parts, folded_placements[axis]
+                        )[index]
+                assert torch.equal(shard.flatten(), folded_shard.flatten())
+
     def test_cross_sharded_fanout_over_capacity_is_rejected(self):
         src = (M2NMesh((1, 2), 0), (REPLICATE, 0))
         dst = (M2NMesh((1, 65), 2), (REPLICATE, 1))
@@ -670,7 +708,7 @@ class TestSourceLayout:
 
     @pytest.mark.parametrize(
         ("dtype", "shape"),
-        [(torch.complex64, (4,)), (torch.float32, (2, 2, 2, 2))],
+        [(torch.complex64, (4,)), (torch.float32, ())],
     )
     def test_transport_capabilities_rejected_during_initialization(self, dtype, shape):
         source = ManifestM2NWeightSource(
@@ -2980,6 +3018,45 @@ class TestTrainerSourceContract:
         engine._send()
 
         buffer.record_stream.assert_called_once_with(stream)
+
+    def test_rank_above_three_is_sent_as_folded_view(self, monkeypatch):
+        meta = M2NParamMeta(
+            "patch_embedding.weight",
+            torch.float32,
+            (8, 3, 4, 4),
+            M2NLayout(M2NMesh((1, 1), 0), REPLICATED),
+        )
+        buffer = torch.arange(8 * 3 * 4 * 4, dtype=torch.float32).view(8, 3, 4, 4)
+        buffer.record_stream = Mock()
+        source = _StaticM2NSource([meta], [(meta.name, buffer)])
+        engine = self._engine(source)
+        monkeypatch.setattr(torch.cuda, "stream", _fake_cuda_stream_context)
+        monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+        monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+
+        engine._send()
+
+        call = engine._m2n.reshard.call_args
+        assert call.args[0].shape == (384,)
+        assert call.args[0].data_ptr() == buffer.data_ptr()
+        assert call.kwargs["src_placements"] == [REPLICATE, 0]
+
+    def test_rank_above_three_rejects_non_contiguous_buffer(self, monkeypatch):
+        meta = M2NParamMeta(
+            "patch_embedding.weight",
+            torch.float32,
+            (8, 3, 4, 4),
+            M2NLayout(M2NMesh((1, 1), 0), REPLICATED),
+        )
+        buffer = torch.zeros(8, 4, 4, 3).permute(0, 3, 1, 2)
+        source = _StaticM2NSource([meta], [(meta.name, buffer)])
+        engine = self._engine(source)
+        monkeypatch.setattr(torch.cuda, "stream", _fake_cuda_stream_context)
+        monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+        monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+
+        with pytest.raises(ValueError, match="contiguous torch tensor"):
+            engine._send()
 
     def test_raw_pointer_uses_declared_shape_and_dtype(self, monkeypatch):
         pointer = 1234

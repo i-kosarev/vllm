@@ -205,6 +205,10 @@ See [`examples/rl/rlhf_m2n.py`](../../../examples/rl/rlhf_m2n.py) for a runnable
 - All parameters currently use one configured inference-worker mesh. Per-parameter
   destination meshes over the same worker subset remain future work.
 - `Partial` placements are not supported.
+- M2N reshards tensors of rank 1 to 3. A higher-rank parameter, such as a
+  vision patch-embedding `Conv2d` weight, is transferred as a contiguous view
+  that merges each sharded dim with the unsharded dims after it. Its trainer
+  buffer must be a contiguous torch tensor or a raw pointer.
 - Models with known model-level checkpoint preprocessing use the full-tensor
   fallback for the affected module.
 - A reshard cannot be issued from inside a CUDA graph capture (weight updates run outside capture, so this only matters for custom callers).
